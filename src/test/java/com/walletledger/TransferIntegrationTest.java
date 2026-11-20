@@ -9,11 +9,15 @@ import com.walletledger.repository.TransactionRepository;
 import com.walletledger.repository.TransactionAuditRepository;
 import com.walletledger.repository.OutboxEventRepository;
 import com.walletledger.entity.OutboxEvent;
+import com.walletledger.entity.Transaction;
 import com.walletledger.repository.WalletRepository;
 import com.walletledger.service.LedgerInvariantChecker;
 import com.walletledger.reconciliation.ReconciliationRunner;
 import com.walletledger.reconciliation.SqlReconciliationChecker;
 import com.walletledger.service.JwtService;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.EntityManagerFactory;
+import jakarta.persistence.PersistenceContext;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -22,19 +26,25 @@ import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
 import java.util.List;
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -56,6 +66,7 @@ class TransferIntegrationTest {
     @Autowired
     private JwtService jwtService;
 
+
     private String bearerToken(Object userId) {
         UUID id = userId instanceof UUID uuid
                 ? uuid
@@ -67,6 +78,12 @@ class TransferIntegrationTest {
     private org.springframework.jdbc.core.JdbcTemplate jdbcTemplate;
 
     @Autowired
+    private EntityManagerFactory entityManagerFactory;
+
+    @PersistenceContext
+    private EntityManager entityManager;
+
+    @Autowired
     private LedgerInvariantChecker ledgerInvariantChecker;
 
     @Autowired
@@ -75,7 +92,7 @@ class TransferIntegrationTest {
     @Autowired
     private LedgerEntryRepository ledgerEntryRepository;
 
-    @Autowired
+    @MockitoSpyBean
     private TransactionRepository transactionRepository;
 
     @Autowired
@@ -85,6 +102,7 @@ class TransferIntegrationTest {
     private OutboxEventRepository outboxEventRepository;
     @MockitoSpyBean
     private OutboxEventRepository outboxEventSpy;
+
 
 
     @Autowired
@@ -271,6 +289,111 @@ class TransferIntegrationTest {
         assertEquals("COMPLETED", payload.get("status").asText());
     }
 
+    @Test
+    void deadlockRetryRunsEachTransferAttemptInAFreshSpringTransaction()
+            throws Exception {
+        String senderId = registerUser();
+        String receiverId = registerUser();
+        String sourceId = createWallet(senderId);
+        String destinationId = createWallet(receiverId);
+        fundWallet(sourceId, 1000);
+
+        String idempotencyKey = "deadlock-proxy-" + UUID.randomUUID();
+
+        AtomicInteger attempts = new AtomicInteger();
+        AtomicReference<UUID> firstTransactionId = new AtomicReference<>();
+        AtomicReference<UUID> secondTransactionId = new AtomicReference<>();
+        AtomicReference<Object> firstTransactionResource = new AtomicReference<>();
+        AtomicReference<Object> secondTransactionResource = new AtomicReference<>();
+
+        doAnswer(invocation -> {
+            Transaction transaction = invocation.getArgument(0);
+
+            // Perform the real persistence operation in the active service transaction.
+            entityManager.persist(transaction);
+            entityManager.flush();
+
+            Object result = transaction;
+
+            // Lifecycle completion also calls saveAndFlush().
+            // Count only the initial PENDING transaction insert per retry.
+            if (transaction.getStatus()
+                    != com.walletledger.entity.TransactionStatus.PENDING) {
+                return result;
+            }
+
+            int attempt = attempts.incrementAndGet();
+
+            assertTrue(TransactionSynchronizationManager.isActualTransactionActive(),
+                    "Every attempt must execute inside an active Spring transaction.");
+
+            Object transactionResource =
+                    TransactionSynchronizationManager.getResource(entityManagerFactory);
+
+            assertNotNull(transactionResource,
+                    "The EntityManager must be bound to the current transaction.");
+
+            if (attempt == 1) {
+                firstTransactionId.set(transaction.getId());
+                firstTransactionResource.set(transactionResource);
+
+                throw new RuntimeException(
+                        "Injected MySQL deadlock after transaction insert",
+                        new SQLException(
+                                "Deadlock found when trying to get lock",
+                                "40001",
+                                1213));
+            }
+
+            secondTransactionId.set(transaction.getId());
+            secondTransactionResource.set(transactionResource);
+
+            return result;
+        }).when(transactionRepository).saveAndFlush(any(Transaction.class));
+
+        mockMvc.perform(post("/api/v1/transfers")
+                        .header("Authorization", bearerToken(senderId))
+                        .header("Idempotency-Key", idempotencyKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(transferBody(sourceId, destinationId, 300)))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.status").value("COMPLETED"));
+
+        assertEquals(2, attempts.get(),
+                "The deadlocked attempt should be retried exactly once.");
+
+        assertNotNull(firstTransactionId.get());
+        assertNotNull(secondTransactionId.get());
+
+        assertNotSame(firstTransactionResource.get(), secondTransactionResource.get(),
+                "Each retry must use a fresh Spring transaction resource.");
+
+        assertNotEquals(firstTransactionId.get(), secondTransactionId.get(),
+                "Each attempt must create its own transaction.");
+
+        assertTrue(!transactionRepository.existsById(firstTransactionId.get()),
+                "The first attempt's flushed transaction row must be rolled back.");
+
+        assertTrue(transactionRepository.existsById(secondTransactionId.get()),
+                "The successful retry's transaction row must remain committed.");
+
+        Transaction committed = transactionRepository.findById(secondTransactionId.get())
+                .orElseThrow();
+
+        assertEquals(com.walletledger.entity.TransactionStatus.COMPLETED,
+                committed.getStatus());
+
+        List<LedgerEntry> committedEntries =
+                ledgerEntryRepository.findByTransactionIdOrderByIdAsc(committed.getId());
+
+        assertEquals(2, committedEntries.size(),
+                "Only the successful retry's balanced ledger entries should remain.");
+
+        assertEquals(700, balance(sourceId));
+        assertEquals(300, balance(destinationId));
+
+        ledgerInvariantChecker.assertNoViolations();
+    }
     @Test
     void insufficientFundsDoNotChangeBalancesOrCreateLedgerEntries()
             throws Exception {
