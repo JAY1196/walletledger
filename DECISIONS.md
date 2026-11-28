@@ -701,3 +701,21 @@ consistent-snapshot scenario.
   protection against false positives.
 - The implementation does not establish production capacity or production
   readiness.
+
+## MONEY-01 — Idempotency replay after reversal
+
+**Decision:** A transaction in `REVERSED` state remains eligible for
+idempotency replay. A retry using the original idempotency key and identical
+request payload returns the original stored HTTP status and response body.
+
+**Request validation:** Reusing an idempotency key with a different request
+hash returns HTTP 422. Transactions that are still `PENDING` or have
+`FAILED` remain conflicts and return HTTP 409.
+
+**Consistency:** Replaying a reversed transaction must not execute the
+financial operation again. Integration tests verify that balances,
+transactions, ledger entries, audit records, and outbox events remain
+unchanged after the retry.
+
+**Coverage:** MySQL integration tests cover reversed top-ups, withdrawals,
+and transfers, including replay of each original response.
