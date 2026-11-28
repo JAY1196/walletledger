@@ -353,7 +353,7 @@ class WalletMoneyMovementIntegrationTest {
     }
 
     @Test
-    void reusingTopUpKeyWithDifferentAmountReturnsConflict()
+    void reusingTopUpKeyWithDifferentAmountReturnsUnprocessableEntity()
             throws Exception {
         String userId = registerUser();
         String walletId = createWallet(userId);
@@ -371,13 +371,13 @@ class WalletMoneyMovementIntegrationTest {
                         .header("Idempotency-Key", key)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(movementBody(700)))
-                .andExpect(status().isConflict());
+                .andExpect(status().isUnprocessableEntity());
 
         assertEquals(500, balance(walletId));
     }
 
     @Test
-    void reusingTopUpKeyForWithdrawalReturnsConflict()
+    void reusingTopUpKeyForWithdrawalReturnsUnprocessableEntity()
             throws Exception {
         String userId = registerUser();
         String walletId = createWallet(userId);
@@ -395,7 +395,7 @@ class WalletMoneyMovementIntegrationTest {
                         .header("Idempotency-Key", key)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(movementBody(500)))
-                .andExpect(status().isConflict());
+                .andExpect(status().isUnprocessableEntity());
 
         assertEquals(500, balance(walletId));
     }

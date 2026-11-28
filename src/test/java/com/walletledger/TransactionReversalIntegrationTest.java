@@ -712,4 +712,501 @@ class TransactionReversalIntegrationTest {
 
         ledgerInvariantChecker.assertNoViolations();
     }
+
+
+    // ------------------------------------------------------------
+    // Reversal racing against spending the same recipient funds
+    // ------------------------------------------------------------
+
+    private int performWithdrawalStatus(
+            String userId, String walletId, long amount, String key)
+            throws Exception {
+
+        return mockMvc.perform(post(
+                        "/api/v1/wallets/{id}/withdraw", walletId)
+                        .header("Authorization", bearerToken(userId))
+                        .header("Idempotency-Key", key)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"amountPaise": %d}
+                                """.formatted(amount)))
+                .andReturn()
+                .getResponse()
+                .getStatus();
+    }
+
+    private int performReversalStatus(
+            String userId, String originalId, String key)
+            throws Exception {
+
+        return mockMvc.perform(post(
+                        "/api/v1/transactions/{id}/reverse", originalId)
+                        .header("Authorization", bearerToken(userId))
+                        .header("Idempotency-Key", key))
+                .andReturn()
+                .getResponse()
+                .getStatus();
+    }
+
+    private long globalWalletBalance() {
+        return walletRepository.findAll().stream()
+                .mapToLong(wallet -> wallet.getBalance())
+                .sum();
+    }
+
+    private void assertUserWalletsNonNegative(
+            String senderWalletId, String recipientWalletId) {
+
+        assertTrue(walletRepository.findById(
+                        UUID.fromString(senderWalletId))
+                        .orElseThrow().getBalance() >= 0,
+                "Sender wallet must never have a negative balance.");
+
+        assertTrue(walletRepository.findById(
+                        UUID.fromString(recipientWalletId))
+                        .orElseThrow().getBalance() >= 0,
+                "Recipient wallet must never have a negative balance.");
+    }
+
+    private void assertSuccessfulMovementRecordDeltas(
+            long transactionsBefore,
+            long ledgerBefore,
+            long auditsBefore,
+            long outboxBefore,
+            long expectedAuditDelta) {
+
+        assertEquals(transactionsBefore + 1, transactionRepository.count(),
+                "Exactly one successful movement transaction should be added.");
+
+        assertEquals(ledgerBefore + 2, ledgerEntryRepository.count(),
+                "Exactly two balanced ledger entries should be added.");
+
+        assertEquals(auditsBefore + expectedAuditDelta,
+                transactionAuditRepository.count(),
+                "Audit record count must match the successful operation.");
+
+        assertEquals(outboxBefore + 1, outboxEventRepository.count(),
+                "Exactly one outbox event should be added.");
+    }
+
+    @Test
+    void concurrentReversalAndWithdrawalCannotSpendSameFundsTwice()
+            throws Exception {
+
+        final int iterations = 10;
+        int reversalWins = 0;
+        int withdrawalWins = 0;
+
+        for (int iteration = 1; iteration <= iterations; iteration++) {
+
+            String senderId = registerUser();
+            String recipientId = registerUser();
+
+            String senderWalletId = createWallet(senderId);
+            String recipientWalletId = createWallet(recipientId);
+
+            createTopUp(senderId, senderWalletId, 1000);
+
+            String originalId = createTransfer(
+                    senderId, senderWalletId, recipientWalletId, 1000);
+
+            assertEquals(1000L,
+                    walletRepository.findById(UUID.fromString(recipientWalletId))
+                            .orElseThrow().getBalance());
+
+            long transactionsBefore = transactionRepository.count();
+            long ledgerBefore = ledgerEntryRepository.count();
+            long auditsBefore = transactionAuditRepository.count();
+            long outboxBefore = outboxEventRepository.count();
+
+            ExecutorService executor = Executors.newFixedThreadPool(2);
+            CountDownLatch ready = new CountDownLatch(2);
+            CountDownLatch start = new CountDownLatch(1);
+
+            try {
+                Future<Integer> reversalFuture = executor.submit(() -> {
+                    ready.countDown();
+
+                    if (!start.await(20, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException(
+                                "Reversal timed out waiting to start.");
+                    }
+
+                    return performReversalStatus(
+                            senderId, originalId,
+                            "race-reversal-" + UUID.randomUUID());
+                });
+
+                Future<Integer> withdrawalFuture = executor.submit(() -> {
+                    ready.countDown();
+
+                    if (!start.await(20, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException(
+                                "Withdrawal timed out waiting to start.");
+                    }
+
+                    return performWithdrawalStatus(
+                            recipientId, recipientWalletId, 1000,
+                            "race-withdrawal-" + UUID.randomUUID());
+                });
+
+                assertTrue(ready.await(20, TimeUnit.SECONDS),
+                        "Both operations must be ready before starting.");
+
+                start.countDown();
+
+                int reversalStatus =
+                        reversalFuture.get(60, TimeUnit.SECONDS);
+
+                int withdrawalStatus =
+                        withdrawalFuture.get(60, TimeUnit.SECONDS);
+
+                if (reversalStatus == 201 && withdrawalStatus == 422) {
+                    reversalWins++;
+                } else if (reversalStatus == 422 && withdrawalStatus == 201) {
+                    withdrawalWins++;
+                } else {
+                    throw new AssertionError(
+                            "Invalid race outcome. Reversal HTTP "
+                                    + reversalStatus
+                                    + ", withdrawal HTTP "
+                                    + withdrawalStatus);
+                }
+
+                Transaction original = transactionRepository.findById(
+                        UUID.fromString(originalId)).orElseThrow();
+
+                assertEquals(
+                        reversalStatus == 201
+                                ? TransactionStatus.REVERSED
+                                : TransactionStatus.COMPLETED,
+                        original.getStatus(),
+                        "Original transfer status must match the winner.");
+
+                assertEquals(0L,
+                        walletRepository.findById(
+                                UUID.fromString(recipientWalletId))
+                                .orElseThrow().getBalance(),
+                        "Recipient must not retain or overspend the funds.");
+
+                assertUserWalletsNonNegative(
+                        senderWalletId, recipientWalletId);
+
+                assertEquals(0L, globalWalletBalance(),
+                        "Global wallet balance must remain zero.");
+
+                assertSuccessfulMovementRecordDeltas(
+                        transactionsBefore,
+                        ledgerBefore,
+                        auditsBefore,
+                        outboxBefore,
+                        reversalStatus == 201 ? 2 : 1);
+
+                ledgerInvariantChecker.assertNoViolations();
+
+            } finally {
+                start.countDown();
+                executor.shutdownNow();
+
+                assertTrue(executor.awaitTermination(
+                                10, TimeUnit.SECONDS),
+                        "Race executor must shut down.");
+            }
+
+            System.out.printf(
+                    "Race %d/%d: reversal wins=%d, withdrawal wins=%d%n",
+                    iteration, iterations, reversalWins, withdrawalWins);
+        }
+
+        System.out.printf(
+                "FINAL RACE TOTALS: reversal wins=%d, withdrawal wins=%d%n",
+                reversalWins, withdrawalWins);
+    }
+
+    @Test
+    void withdrawalThenReversalRejectsReversalForInsufficientFunds()
+            throws Exception {
+
+        String senderId = registerUser();
+        String recipientId = registerUser();
+
+        String senderWalletId = createWallet(senderId);
+        String recipientWalletId = createWallet(recipientId);
+
+        createTopUp(senderId, senderWalletId, 1000);
+
+        String originalId = createTransfer(
+                senderId, senderWalletId, recipientWalletId, 1000);
+
+        long transactionsBefore = transactionRepository.count();
+        long ledgerBefore = ledgerEntryRepository.count();
+        long auditsBefore = transactionAuditRepository.count();
+        long outboxBefore = outboxEventRepository.count();
+
+        assertEquals(201, performWithdrawalStatus(
+                recipientId, recipientWalletId, 1000,
+                "sequential-withdraw-first-" + UUID.randomUUID()));
+
+        assertEquals(422, performReversalStatus(
+                senderId, originalId,
+                "sequential-reverse-second-" + UUID.randomUUID()));
+
+        assertEquals(TransactionStatus.COMPLETED,
+                transactionRepository.findById(UUID.fromString(originalId))
+                        .orElseThrow().getStatus());
+
+        assertEquals(0L,
+                walletRepository.findById(UUID.fromString(recipientWalletId))
+                        .orElseThrow().getBalance());
+
+        assertUserWalletsNonNegative(senderWalletId, recipientWalletId);
+        assertEquals(0L, globalWalletBalance());
+
+        assertSuccessfulMovementRecordDeltas(
+                transactionsBefore,
+                ledgerBefore,
+                auditsBefore,
+                outboxBefore,
+                1);
+
+        ledgerInvariantChecker.assertNoViolations();
+    }
+
+    @Test
+    void reversalThenWithdrawalRejectsWithdrawalForInsufficientFunds()
+            throws Exception {
+
+        String senderId = registerUser();
+        String recipientId = registerUser();
+
+        String senderWalletId = createWallet(senderId);
+        String recipientWalletId = createWallet(recipientId);
+
+        createTopUp(senderId, senderWalletId, 1000);
+
+        String originalId = createTransfer(
+                senderId, senderWalletId, recipientWalletId, 1000);
+
+        long transactionsBefore = transactionRepository.count();
+        long ledgerBefore = ledgerEntryRepository.count();
+        long auditsBefore = transactionAuditRepository.count();
+        long outboxBefore = outboxEventRepository.count();
+
+        assertEquals(201, performReversalStatus(
+                senderId, originalId,
+                "sequential-reverse-first-" + UUID.randomUUID()));
+
+        assertEquals(422, performWithdrawalStatus(
+                recipientId, recipientWalletId, 1000,
+                "sequential-withdraw-second-" + UUID.randomUUID()));
+
+        assertEquals(TransactionStatus.REVERSED,
+                transactionRepository.findById(UUID.fromString(originalId))
+                        .orElseThrow().getStatus());
+
+        assertEquals(0L,
+                walletRepository.findById(UUID.fromString(recipientWalletId))
+                        .orElseThrow().getBalance());
+
+        assertUserWalletsNonNegative(senderWalletId, recipientWalletId);
+        assertEquals(0L, globalWalletBalance());
+
+        assertSuccessfulMovementRecordDeltas(
+                transactionsBefore,
+                ledgerBefore,
+                auditsBefore,
+                outboxBefore,
+                2);
+
+        ledgerInvariantChecker.assertNoViolations();
+    }
+
+
+
+    @Test
+    void reversedTopUpReplaysOriginalIdempotentResponse() throws Exception {
+        String userId = registerUser();
+        String walletId = createWallet(userId);
+        String key = "money-01-topup-" + UUID.randomUUID();
+        String body = """
+                {"amountPaise": 300}
+                """;
+
+        var first = mockMvc.perform(post(
+                        "/api/v1/wallets/{id}/topup", walletId)
+                        .header("Authorization", bearerToken(userId))
+                        .header("Idempotency-Key", key)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isCreated())
+                .andReturn();
+
+        String originalResponse = first.getResponse().getContentAsString();
+        String transactionId = jsonMapper.readTree(originalResponse)
+                .get("transactionId").asText();
+
+        reverse(userId, transactionId, "money-01-reverse-" + UUID.randomUUID());
+
+        assertEquals(TransactionStatus.REVERSED,
+                transactionRepository.findById(UUID.fromString(transactionId))
+                        .orElseThrow().getStatus());
+
+        long balanceAfterReversal = walletRepository
+                .findById(UUID.fromString(walletId)).orElseThrow().getBalance();
+        long transactionsAfterReversal = transactionRepository.count();
+        long ledgerAfterReversal = ledgerEntryRepository.count();
+        long auditsAfterReversal = transactionAuditRepository.count();
+        long outboxAfterReversal = outboxEventRepository.count();
+
+        var retry = mockMvc.perform(post(
+                        "/api/v1/wallets/{id}/topup", walletId)
+                        .header("Authorization", bearerToken(userId))
+                        .header("Idempotency-Key", key)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andReturn()
+                .getResponse();
+
+        assertEquals(first.getResponse().getStatus(), retry.getStatus());
+        assertEquals(originalResponse, retry.getContentAsString());
+        assertEquals(balanceAfterReversal,
+                walletRepository.findById(UUID.fromString(walletId))
+                        .orElseThrow().getBalance());
+        assertEquals(transactionsAfterReversal, transactionRepository.count());
+        assertEquals(ledgerAfterReversal, ledgerEntryRepository.count());
+        assertEquals(auditsAfterReversal, transactionAuditRepository.count());
+        assertEquals(outboxAfterReversal, outboxEventRepository.count());
+    }
+
+    @Test
+    void reversedWithdrawalReplaysOriginalIdempotentResponse() throws Exception {
+        String userId = registerUser();
+        String walletId = createWallet(userId);
+
+        createTopUp(userId, walletId, 1000);
+
+        String key = "money-01-withdraw-" + UUID.randomUUID();
+        String body = """
+                {"amountPaise": 300}
+                """;
+
+        var first = mockMvc.perform(post(
+                        "/api/v1/wallets/{id}/withdraw", walletId)
+                        .header("Authorization", bearerToken(userId))
+                        .header("Idempotency-Key", key)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isCreated())
+                .andReturn();
+
+        String originalResponse = first.getResponse().getContentAsString();
+        String transactionId = jsonMapper.readTree(originalResponse)
+                .get("transactionId").asText();
+
+        reverse(userId, transactionId, "money-01-reverse-" + UUID.randomUUID());
+
+        assertEquals(TransactionStatus.REVERSED,
+                transactionRepository.findById(UUID.fromString(transactionId))
+                        .orElseThrow().getStatus());
+
+        long balanceAfterReversal = walletRepository
+                .findById(UUID.fromString(walletId)).orElseThrow().getBalance();
+        long transactionsAfterReversal = transactionRepository.count();
+        long ledgerAfterReversal = ledgerEntryRepository.count();
+        long auditsAfterReversal = transactionAuditRepository.count();
+        long outboxAfterReversal = outboxEventRepository.count();
+
+        var retry = mockMvc.perform(post(
+                        "/api/v1/wallets/{id}/withdraw", walletId)
+                        .header("Authorization", bearerToken(userId))
+                        .header("Idempotency-Key", key)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andReturn()
+                .getResponse();
+
+        assertEquals(first.getResponse().getStatus(), retry.getStatus());
+        assertEquals(originalResponse, retry.getContentAsString());
+        assertEquals(balanceAfterReversal,
+                walletRepository.findById(UUID.fromString(walletId))
+                        .orElseThrow().getBalance());
+        assertEquals(transactionsAfterReversal, transactionRepository.count());
+        assertEquals(ledgerAfterReversal, ledgerEntryRepository.count());
+        assertEquals(auditsAfterReversal, transactionAuditRepository.count());
+        assertEquals(outboxAfterReversal, outboxEventRepository.count());
+    }
+
+    @Test
+    void reversedTransferReplaysOriginalIdempotentResponse() throws Exception {
+        String senderId = registerUser();
+        String recipientId = registerUser();
+
+        String senderWalletId = createWallet(senderId);
+        String recipientWalletId = createWallet(recipientId);
+
+        createTopUp(senderId, senderWalletId, 1000);
+
+        String key = "money-01-transfer-" + UUID.randomUUID();
+        String body = """
+                {
+                  "sourceWalletId": "%s",
+                  "destinationWalletId": "%s",
+                  "amountPaise": 300
+                }
+                """.formatted(senderWalletId, recipientWalletId);
+
+        var first = mockMvc.perform(post("/api/v1/transfers")
+                        .header("Authorization", bearerToken(senderId))
+                        .header("Idempotency-Key", key)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isCreated())
+                .andReturn();
+
+        String originalResponse = first.getResponse().getContentAsString();
+        String transactionId = jsonMapper.readTree(originalResponse)
+                .get("transactionId").asText();
+
+        reverse(senderId, transactionId,
+                "money-01-reverse-" + UUID.randomUUID());
+
+        assertEquals(TransactionStatus.REVERSED,
+                transactionRepository.findById(UUID.fromString(transactionId))
+                        .orElseThrow().getStatus());
+
+        long senderBalanceAfterReversal = walletRepository
+                .findById(UUID.fromString(senderWalletId))
+                .orElseThrow().getBalance();
+        long recipientBalanceAfterReversal = walletRepository
+                .findById(UUID.fromString(recipientWalletId))
+                .orElseThrow().getBalance();
+
+        long transactionsAfterReversal = transactionRepository.count();
+        long ledgerAfterReversal = ledgerEntryRepository.count();
+        long auditsAfterReversal = transactionAuditRepository.count();
+        long outboxAfterReversal = outboxEventRepository.count();
+
+        var retry = mockMvc.perform(post("/api/v1/transfers")
+                        .header("Authorization", bearerToken(senderId))
+                        .header("Idempotency-Key", key)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andReturn()
+                .getResponse();
+
+        assertEquals(first.getResponse().getStatus(), retry.getStatus());
+        assertEquals(originalResponse, retry.getContentAsString());
+
+        assertEquals(senderBalanceAfterReversal,
+                walletRepository.findById(UUID.fromString(senderWalletId))
+                        .orElseThrow().getBalance());
+        assertEquals(recipientBalanceAfterReversal,
+                walletRepository.findById(UUID.fromString(recipientWalletId))
+                        .orElseThrow().getBalance());
+
+        assertEquals(transactionsAfterReversal, transactionRepository.count());
+        assertEquals(ledgerAfterReversal, ledgerEntryRepository.count());
+        assertEquals(auditsAfterReversal, transactionAuditRepository.count());
+        assertEquals(outboxAfterReversal, outboxEventRepository.count());
+    }
 }

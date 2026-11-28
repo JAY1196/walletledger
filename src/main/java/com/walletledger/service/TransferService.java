@@ -73,11 +73,12 @@ public class TransferService {
             Transaction existing = previous.get();
 
             if (!MessageDigest.isEqual(existing.getRequestHash(), requestHash)) {
-                throw new ApiException(ErrorCode.CONFLICT,
+                throw new ApiException(ErrorCode.UNPROCESSABLE_ENTITY,
                         "This idempotency key was already used for a different request.");
             }
 
-            if (existing.getStatus() == TransactionStatus.COMPLETED) {
+            if (existing.getStatus() == TransactionStatus.COMPLETED
+                || existing.getStatus() == TransactionStatus.REVERSED) {
                 return toHttpResponse(existing);
             }
 
@@ -107,11 +108,12 @@ public class TransferService {
             Transaction existing = concurrentPrevious.get();
 
             if (!MessageDigest.isEqual(existing.getRequestHash(), requestHash)) {
-                throw new ApiException(ErrorCode.CONFLICT,
+                throw new ApiException(ErrorCode.UNPROCESSABLE_ENTITY,
                         "This idempotency key was already used for a different request.");
             }
 
-            if (existing.getStatus() == TransactionStatus.COMPLETED) {
+            if (existing.getStatus() == TransactionStatus.COMPLETED
+                || existing.getStatus() == TransactionStatus.REVERSED) {
                 return toHttpResponse(existing);
             }
 
@@ -230,7 +232,7 @@ public class TransferService {
 
         if (status == null || body == null || body.isBlank()) {
             throw new IllegalStateException(
-                    "Completed transaction is missing its stored HTTP response.");
+                    "Transaction is missing its stored HTTP response.");
         }
 
         return new TransferHttpResponse(status.intValue(), body);

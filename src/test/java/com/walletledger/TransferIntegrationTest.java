@@ -486,7 +486,7 @@ class TransferIntegrationTest {
         assertEquals(250, balance(destinationId));
     }
     @Test
-    void reusingIdempotencyKeyForDifferentRequestReturnsConflict()
+    void reusingIdempotencyKeyForDifferentRequestReturnsUnprocessableEntity()
             throws Exception {
         String senderId = registerUser();
         String receiverId = registerUser();
@@ -508,8 +508,8 @@ class TransferIntegrationTest {
                         .header("Idempotency-Key", key)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(transferBody(sourceId, destinationId, 300)))
-                .andExpect(status().isConflict())
-                .andExpect(jsonPath("$.code").value("CONFLICT"));
+                .andExpect(status().isUnprocessableEntity())
+                .andExpect(jsonPath("$.code").value("UNPROCESSABLE_ENTITY"));
 
         assertEquals(800, balance(sourceId));
         assertEquals(200, balance(destinationId));
@@ -912,6 +912,19 @@ class TransferIntegrationTest {
         fundWallet(walletA, startingBalancePaise);
         fundWallet(walletB, startingBalancePaise);
 
+        long transactionsBefore = transactionRepository.count();
+        long ledgerEntriesBefore = ledgerEntryRepository.count();
+        long auditRecordsBefore = transactionAuditRepository.count();
+        long outboxEventsBefore = outboxEventRepository.count();
+
+        long globalBalanceBefore = jdbcTemplate.queryForObject(
+                "SELECT COALESCE(SUM(balance), 0) FROM wallets",
+                Long.class
+        );
+
+        assertEquals(0L, globalBalanceBefore,
+                "Global wallet balance should be zero before stress transfers.");
+
         ExecutorService executor = Executors.newFixedThreadPool(workerCount);
         CountDownLatch ready = new CountDownLatch(workerCount);
         CountDownLatch start = new CountDownLatch(1);
@@ -967,6 +980,32 @@ class TransferIntegrationTest {
                 "Wallet A should finish with its original balance.");
         assertEquals(startingBalancePaise, balance(walletB),
                 "Wallet B should finish with its original balance.");
+
+        long globalBalanceAfter = jdbcTemplate.queryForObject(
+                "SELECT COALESCE(SUM(balance), 0) FROM wallets",
+                Long.class
+        );
+
+        assertEquals(0L, globalBalanceAfter,
+                "Global wallet balance must remain zero.");
+        assertEquals(globalBalanceBefore, globalBalanceAfter,
+                "Global balance must remain unchanged.");
+
+        assertEquals(2000L,
+                transactionRepository.count() - transactionsBefore,
+                "Exactly 2,000 transactions must be created.");
+
+        assertEquals(4000L,
+                ledgerEntryRepository.count() - ledgerEntriesBefore,
+                "Exactly 4,000 ledger entries must be created.");
+
+        assertEquals(2000L,
+                transactionAuditRepository.count() - auditRecordsBefore,
+                "Exactly 2,000 audit records must be created.");
+
+        assertEquals(2000L,
+                outboxEventRepository.count() - outboxEventsBefore,
+                "Exactly 2,000 outbox events must be created.");
 
         ledgerInvariantChecker.assertNoViolations();
     }
