@@ -290,7 +290,16 @@ export function handleSummary(data) {
     '',
   ].join('\n');
 
-  return {
-    stdout: summary,
-  };
+  // Never export setup_data: it contains the benchmark authentication tokens.
+  const safeData = { ...data };
+  delete safeData.setup_data;
+
+  const outputs = { stdout: summary };
+  const summaryFile = __ENV.SUMMARY_FILE;
+
+  if (summaryFile) {
+    outputs[summaryFile] = JSON.stringify(safeData, null, 2);
+  }
+
+  return outputs;
 }

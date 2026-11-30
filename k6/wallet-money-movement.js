@@ -64,3 +64,41 @@ export default function (data) {
 
   sleep(0.5);
 }
+
+
+export function handleSummary(data) {
+  // Never export setup_data: it contains the benchmark authentication token.
+  const safeData = { ...data };
+  delete safeData.setup_data;
+
+  const metricValue = (name, key) => {
+    const value = data.metrics[name]?.values?.[key];
+    return value === undefined ? 'n/a' : value;
+  };
+
+  const failureRate = metricValue('http_req_failed', 'rate');
+  const failureText =
+    typeof failureRate === 'number'
+      ? `${(failureRate * 100).toFixed(2)}%`
+      : failureRate;
+
+  const summary = [
+    '',
+    '========== WalletLedger Money-Movement Benchmark ==========',
+    `HTTP requests: ${metricValue('http_reqs', 'count')}`,
+    `HTTP request rate: ${metricValue('http_reqs', 'rate')} requests/s`,
+    `HTTP request failures: ${failureText}`,
+    `HTTP request duration p95: ${metricValue('http_req_duration', 'p(95)')} ms`,
+    '===========================================================',
+    '',
+  ].join('\n');
+
+  const outputs = { stdout: summary };
+  const summaryFile = __ENV.SUMMARY_FILE;
+
+  if (summaryFile) {
+    outputs[summaryFile] = JSON.stringify(safeData, null, 2);
+  }
+
+  return outputs;
+}

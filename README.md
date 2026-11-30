@@ -428,7 +428,33 @@ WalletLedger implements Redis-backed token-bucket API rate limiting.
 6. Forwarded IP headers must only be trusted when supplied and sanitized by configured trusted proxies. Arbitrary client-supplied forwarding headers must not be trusted.
 7. Redis outage causes rate limiting to fail open. Requests are allowed when Redis is unavailable, preserving availability but temporarily removing rate-limit enforcement.
 
-The benchmark profile raises rate-limit capacities for isolated load testing. It must not be used as a production profile.
+The benchmark profile raises login and money-movement rate-limit capacities
+to 100,000 tokens per minute. It is intended only for isolated local load
+testing and must never be used as a production profile.
+
+### Running with the benchmark profile
+
+Start MySQL and Redis, build the application image, and stop the normal
+application container:
+
+```powershell
+docker compose up -d mysql redis
+docker compose build app
+docker compose stop app
+```
+
+Start the application with both Docker and benchmark profiles:
+
+```powershell
+docker compose run --rm --no-deps --service-ports -e SPRING_PROFILES_ACTIVE=docker,benchmark app
+```
+
+Keep this terminal running and execute the k6 scenarios from a second
+PowerShell terminal. The application remains available at the configured
+host port.
+
+Press Ctrl+C to stop the temporary benchmark application. The normal
+Docker profile remains the default for regular application startup.
 
 ## Wallet statements (W2)
 
