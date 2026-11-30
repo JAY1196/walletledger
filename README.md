@@ -325,8 +325,8 @@ Latest verified Maven build:
 
 | Result | Count |
 |---|---:|
-| Verification date | 2026-11-02 |
-| Tests run | 171 |
+| Verification date | 2026-11-28 |
+| Tests run | 211 |
 | Failures | 0 |
 | Errors | 0 |
 | Skipped | 0 |
@@ -469,6 +469,7 @@ Docker profile remains the default for regular application startup.
 - Invalid cursors and invalid limits return `400 BAD_REQUEST`.
 - A joined statement query retrieves ledger entries, transaction details, and counterparty information. There are no per-entry transaction or wallet lookups.
 - SYSTEM wallet identifiers are hidden from the counterparty field and represented as null.
+- The `status` field represents the transaction's current status, not a separate status belonging to the individual ledger entry.
 - Reversals appear as separate ledger entries. The original transaction reflects its `REVERSED` status.
 - The W2 GET endpoint is JWT-protected but is not included in the W1 POST rate-limiting rules.
 - Pagination is not a database snapshot. Entries inserted after a page is read do not move the existing cursor; a fresh first-page request can show them.
@@ -508,24 +509,11 @@ These are observed local execution plans, not a production performance guarantee
 
 ## Project status
 
-WalletLedger's current implemented scope includes transactional wallet operations, idempotent money movement, Phase 1 transaction reversals, the owner-scoped W2 wallet statement API with keyset pagination, ledger/audit/outbox integration, bounded deadlock retry, concurrency/integrity tests, and JWT bearer authentication. The latest local full clean verification on 2026-11-02 passed 171 tests, with 0 failures, 0 errors, and 0 skipped. This is local working-tree evidence; the merged main commit has a separate successful GitHub Actions CI run. Earlier checkpoints passed 113 combined working-tree tests and 112 tests in the isolated Phase 1 snapshot.
+WalletLedger's current implemented scope includes transactional wallet operations, reversal-aware idempotent money movement, ledger/audit/outbox recording, bounded deadlock retry, JWT bearer authentication, Redis-backed token-bucket API rate limiting with tested fail-open behavior during Redis outages, owner-scoped W2 wallet statements with keyset pagination, and W3 automated read-only financial reconciliation using a consistent REPEATABLE READ snapshot.
+
+The latest local full clean verification on 2026-11-28 passed 211 tests, with 0 failures, 0 errors, and 0 skipped. GitHub Actions CI also completed successfully for the release commit. These results provide verification evidence for the tested cases, not a guarantee of correctness under every production workload or infrastructure failure.
 
 The repository is published on GitHub for review and demonstration. The implemented scope, verification evidence, and known limitations are documented above. Benchmark results are local observations and do not establish production capacity.
-
-## Wallet statements (W2)
-
-The owner-scoped statement endpoint is:
-
-`GET /api/v1/wallets/{id}/transactions`
-
-- Uses descending keyset pagination with an opaque cursor.
-- Supports a default page size of 20 and a maximum of 100 entries.
-- The endpoint is a GET request and is not covered by the configured Redis rate-limiting rules, which currently target login and selected money-movement POST endpoints.
-- TOPUP and WITHDRAWAL entries show a `null` counterparty wallet ID when the other side is the internal SYSTEM wallet. The SYSTEM wallet is intentionally hidden from customer-facing statements.
-- The `status` field represents the transaction's current status, not a separate status belonging to the individual ledger entry.
-- Pagination is not a single database snapshot. Refresh the first page to see new activity committed after a pagination walk begins.
-
-The statement query uses the composite index `idx_ledger_wallet_cursor (wallet_id, id DESC)`. Local MySQL 8.4.11 EXPLAIN checks confirmed index use for both first-page and cursor-page queries.
 
 ## Automated reconciliation (W3)
 
