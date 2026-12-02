@@ -2,18 +2,53 @@
 
 [![CI](https://github.com/JAY1196/walletledger/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/JAY1196/walletledger/actions/workflows/ci.yml)
 
+A production-style financial wallet REST API built with **Java 21, Spring Boot, MySQL and Redis**. WalletLedger focuses on reliable money movement under concurrency, retries and failures, backed by an auditable ledger and automated financial reconciliation.
+
 ## Highlights
 
-- Phase 1 transaction reversals are implemented. Isolated Phase 1 verification passed: 112 tests, 0 failures, 0 errors, 0 skipped. The combined working-tree run passed 113 tests.
-- 2,000 opposite-direction concurrent transfers tested, plus a forced real-MySQL error 1213 deadlock recovery test.
-- The latest two per-scenario k6 runs completed 6,854 iterations up to 25 VUs, with 0% reported HTTP failures and zero integrity violations afterward.
-- Double-entry ledger postings, transaction audit records, and outbox events are written within the same transaction.
+- **Transactional money movement:** top-ups, withdrawals, transfers and transaction reversals.
+- **Concurrency safety:** 2,000 opposite-direction concurrent transfers tested, plus a forced real-MySQL error 1213 deadlock recovery test.
+- **Idempotency:** protection against duplicate money-movement requests, including reversal-aware retry behavior.
+- **Double-entry ledger:** ledger postings, transaction audit records and outbox events are written in the same database transaction.
+- **API security:** JWT bearer authentication and Redis-backed token-bucket rate limiting.
+- **Wallet statements (W2):** owner-scoped statements with keyset pagination.
+- **Financial reconciliation (W3):** five read-only integrity checks using a consistent database snapshot.
+- **Verification:** latest documented clean verification passed 211 tests, with 0 failures, 0 errors and 0 skipped.
+- **Load testing:** documented local k6 scenarios completed 6,854 iterations up to 25 virtual users, with 0% reported HTTP failures and zero post-run integrity violations.
 
-A production-style REST backend for wallet operations, built with Java 21, Spring Boot, and MySQL. The project focuses on correct money movement under retries and concurrency, with an auditable ledger and database integrity checks.
+## Table of contents
 
-## What it does
-
-WalletLedger supports user and wallet creation, balance queries, top-ups, withdrawals, transfers, and transaction reversals. Money movement uses idempotency keys, transactional database operations, wallet locking, bounded MySQL deadlock retries, and ledger/audit/outbox records.
+- [Architecture](#architecture)
+- [Money-transfer flow](#money-transfer-flow)
+- [Technology](#technology)
+- [Continuous integration](#continuous-integration)
+- [Key design decisions](#key-design-decisions)
+- [Prerequisites](#prerequisites)
+- [Run with Docker Compose](#run-with-docker-compose)
+  - [Health and API documentation](#health-and-api-documentation)
+  - [Stop the services](#stop-the-services)
+- [Run and test without Dockerizing the application](#run-and-test-without-dockerizing-the-application)
+- [REST API](#rest-api)
+  - [Example requests using Windows PowerShell](#example-requests-using-windows-powershell)
+- [Testing and correctness](#testing-and-correctness)
+- [Benchmark results](#benchmark-results)
+  - [Test environment](#test-environment)
+  - [Latest rerun results](#latest-rerun-results)
+  - [Post-benchmark integrity checks](#post-benchmark-integrity-checks)
+- [API rate limiting (W1)](#api-rate-limiting-w1)
+  - [Rate-limiting limitations](#rate-limiting-limitations)
+  - [Running with the benchmark profile](#running-with-the-benchmark-profile)
+- [Wallet statements (W2)](#wallet-statements-w2)
+  - [W2 database index verification](#w2-database-index-verification)
+- [Automated reconciliation (W3)](#automated-reconciliation-w3)
+  - [Five reconciliation checks](#five-reconciliation-checks)
+  - [Consistent snapshot](#consistent-snapshot)
+  - [Scheduling configuration](#scheduling-configuration)
+  - [Execution outcomes](#execution-outcomes)
+  - [Limitations](#limitations)
+- [Security and operational limitations](#security-and-operational-limitations)
+- [Next steps](#next-steps)
+- [Project status](#project-status)
 
 ## Architecture
 
@@ -487,34 +522,6 @@ Live MySQL 8.4.11 verification on 2026-11-02:
 - Transaction and wallet joins used `eq_ref` primary-key lookups.
 
 These are observed local execution plans, not a production performance guarantee.
-## Security and operational limitations
-
-- JWT bearer authentication and Redis-backed API rate limiting are implemented; production hardening, including secret rotation, TLS enforcement, rate-limit monitoring and proxy configuration, and a security review, remains necessary.
-- A shared system wallet can become a contention hotspot.
-- The benchmarks ran on a single machine; they are not distributed production benchmarks.
-- Redis supports distributed API rate limiting; MySQL remains authoritative for balances, ledger entries, and transaction state.
-- Outbox events are recorded, but a production outbox publisher and delivery/retry workflow are not implemented.
-- No fraud detection engine is included in this version.
-- Transaction reversals are implemented in Phase 1; the owner-scoped wallet statement API is implemented in W2.
-- Production deployment still requires proper identity, authorization, secrets management, monitoring, operational recovery procedures and security review.
-
-## Next steps
-
-1. Harden authentication and authorization for production deployment, including secret rotation, TLS, and security review.
-2. Implement an outbox publisher with reliable delivery, retries and observability.
-3. Harden and monitor the implemented API rate limiting in production.
-4. Review and extend statement API observability and operational monitoring where needed.
-5. Rerun the k6 scenarios in a dedicated environment using the packaged Docker application, and document the environment and limits.
-6. Keep fraud detection as a separate future project that consumes published events; do not add synchronous fraud logic to WalletLedger.
-
-## Project status
-
-WalletLedger's current implemented scope includes transactional wallet operations, reversal-aware idempotent money movement, ledger/audit/outbox recording, bounded deadlock retry, JWT bearer authentication, Redis-backed token-bucket API rate limiting with tested fail-open behavior during Redis outages, owner-scoped W2 wallet statements with keyset pagination, and W3 automated read-only financial reconciliation using a consistent REPEATABLE READ snapshot.
-
-The latest local full clean verification on 2026-11-28 passed 211 tests, with 0 failures, 0 errors, and 0 skipped. GitHub Actions CI also completed successfully for the release commit. These results provide verification evidence for the tested cases, not a guarantee of correctness under every production workload or infrastructure failure.
-
-The repository is published on GitHub for review and demonstration. The implemented scope, verification evidence, and known limitations are documented above. Benchmark results are local observations and do not establish production capacity.
-
 ## Automated reconciliation (W3)
 
 WalletLedger includes a read-only SQL reconciliation process covering five financial integrity checks.
@@ -563,3 +570,31 @@ A MySQL named lock prevents overlapping scheduled runs across application instan
 - Query runtime grows with ledger and transaction data size.
 - Reconciliation history retention and automated cleanup are not implemented.
 - The controlled snapshot test does not prove universal protection against false positives.
+
+## Security and operational limitations
+
+- JWT bearer authentication and Redis-backed API rate limiting are implemented; production hardening, including secret rotation, TLS enforcement, rate-limit monitoring and proxy configuration, and a security review, remains necessary.
+- A shared system wallet can become a contention hotspot.
+- The benchmarks ran on a single machine; they are not distributed production benchmarks.
+- Redis supports distributed API rate limiting; MySQL remains authoritative for balances, ledger entries, and transaction state.
+- Outbox events are recorded, but a production outbox publisher and delivery/retry workflow are not implemented.
+- No fraud detection engine is included in this version.
+- Transaction reversals are implemented in Phase 1; the owner-scoped wallet statement API is implemented in W2.
+- Production deployment still requires proper identity, authorization, secrets management, monitoring, operational recovery procedures and security review.
+
+## Next steps
+
+1. Harden authentication and authorization for production deployment, including secret rotation, TLS, and security review.
+2. Implement an outbox publisher with reliable delivery, retries and observability.
+3. Harden and monitor the implemented API rate limiting in production.
+4. Review and extend statement API observability and operational monitoring where needed.
+5. Rerun the k6 scenarios in a dedicated environment using the packaged Docker application, and document the environment and limits.
+6. Keep fraud detection as a separate future project that consumes published events; do not add synchronous fraud logic to WalletLedger.
+
+## Project status
+
+WalletLedger's current implemented scope includes transactional wallet operations, reversal-aware idempotent money movement, ledger/audit/outbox recording, bounded deadlock retry, JWT bearer authentication, Redis-backed token-bucket API rate limiting with tested fail-open behavior during Redis outages, owner-scoped W2 wallet statements with keyset pagination, and W3 automated read-only financial reconciliation using a consistent REPEATABLE READ snapshot.
+
+The latest local full clean verification on 2026-11-28 passed 211 tests, with 0 failures, 0 errors, and 0 skipped. GitHub Actions CI also completed successfully for the release commit. These results provide verification evidence for the tested cases, not a guarantee of correctness under every production workload or infrastructure failure.
+
+The repository is published on GitHub for review and demonstration. The implemented scope, verification evidence, and known limitations are documented above. Benchmark results are local observations and do not establish production capacity.
